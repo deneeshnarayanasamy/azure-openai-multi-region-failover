@@ -1,0 +1,137 @@
+<policies>
+    <inbound>
+        <!-- Circuit breaker logic -->
+        <set-variable name="failoverCount" value="@{
+            string counterKey = "failover-count-" + context.Deployment.Region;
+            int count = context.Variables.ContainsKey(counterKey) 
+                ? (int)context.Variables[counterKey] 
+                : 0;
+            
+            if (count > 10) { // Circuit breaker threshold
+                // Check if 5 minutes have passed since last circuit break
+                if (DateTime.UtcNow > context.Variables.GetValueOrDefault<DateTime>("circuit-breaker-time", DateTime.MinValue).AddMinutes(5)) {
+                    // Reset counter and allow a test request
+                    context.Variables[counterKey] = 0;
+                    return 0;
+                }
+                // Circuit still open
+                return count;
+            }
+            // Increment counter
+            return count + 1;
+        }" />
+
+        <choose>
+            <when condition="@((int)context.Variables["failoverCount"] > 10)">
+                <!-- Circuit is open, return friendly error -->
+                <return-response>
+                    <set-status code="503" reason="Service Unavailable" />
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json</value>
+                    </set-header>
+                    <set-header name="Retry-After" exists-action="override">
+                        <value>300</value>
+                    </set-header>
+                    <set-body>{"error": {"code": "ServiceUnavailable", "message": "All regions currently at capacity. Please try again in a few minutes."}}</set-body>
+                </return-response>
+            </when>
+        </choose>
+        
+        <!-- Standard failover setup continues here -->
+        <set-variable name="originalPath" value="@(context.Request.Url.Path)" />
+        <set-variable name="deploymentName" 
+                      value="@{
+                          var path = context.Request.Url.Path;
+                          var match = System.Text.RegularExpressions.Regex.Match(
+                              path, @"/openai/deployments/([^/]+)/");
+                          return match.Success ? match.Groups[1].Value : "";
+                      }" />
+        
+        <set-backend-service base-url="https://westus-primary.openai.azure.com/openai" />
+        
+        <set-header name="api-key" exists-action="override">
+            <value>{{primary-openai-key}}</value>
+        </set-header>
+    </inbound>
+    
+    <backend>
+        <forward-request buffer-response="true" />
+    </backend>
+    
+    <outbound>
+        <choose>
+            <when condition="@(context.Response.StatusCode == 429)">
+                <!-- Update circuit breaker counter -->
+                <set-variable name="newCount" value="@{
+                    string counterKey = "failover-count-" + context.Deployment.Region;
+                    int count = context.Variables.ContainsKey(counterKey) 
+                        ? (int)context.Variables[counterKey] 
+                        : 0;
+                    context.Variables[counterKey] = count + 1;
+                    
+                    if (count + 1 > 10) {
+                        context.Variables["circuit-breaker-time"] = DateTime.UtcNow;
+                    }
+                    return count + 1;
+                }" />
+                
+                <trace source="apim-circuit-breaker">
+                    Failover count: @(context.Variables.GetValueOrDefault<int>("newCount", 0))
+                </trace>
+                
+                <!-- Attempt failover -->
+                <send-request mode="new" response-variable-name="failoverResponse" 
+                              timeout="120" ignore-error="false">
+                    <set-url>@{
+                        var deployment = context.Variables.GetValueOrDefault<string>("deploymentName");
+                        return $"https://eastus-secondary.openai.azure.com/openai/deployments/{deployment}/chat/completions?api-version=2024-08-01-preview";
+                    }</set-url>
+                    <set-method>POST</set-method>
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json</value>
+                    </set-header>
+                    <set-header name="api-key" exists-action="override">
+                        <value>{{secondary-openai-key}}</value>
+                    </set-header>
+                    <set-body>@(context.Request.Body.As<string>(preserveContent: true))</set-body>
+                </send-request>
+                
+                <return-response>
+                    <set-status code="@(((IResponse)context.Variables["failoverResponse"]).StatusCode)" 
+                                reason="@(((IResponse)context.Variables["failoverResponse"]).StatusReason)" />
+                    <set-header name="X-Served-By" exists-action="override">
+                        <value>secondary-region</value>
+                    </set-header>
+                    <set-header name="X-Failover" exists-action="override">
+                        <value>true</value>
+                    </set-header>
+                    <set-header name="X-Circuit-Breaker-Count" exists-action="override">
+                        <value>@(context.Variables.GetValueOrDefault<int>("newCount", 0).ToString())</value>
+                    </set-header>
+                    <set-body>@(((IResponse)context.Variables["failoverResponse"]).Body.As<string>())</set-body>
+                </return-response>
+            </when>
+        </choose>
+        
+        <!-- Reset circuit breaker on successful primary response -->
+        <choose>
+            <when condition="@(context.Response.StatusCode == 200)">
+                <set-variable name="resetCounter" value="@{
+                    string counterKey = "failover-count-" + context.Deployment.Region;
+                    context.Variables[counterKey] = 0;
+                    return 0;
+                }" />
+            </when>
+        </choose>
+        
+        <set-header name="X-Served-By" exists-action="skip">
+            <value>primary-region</value>
+        </set-header>
+    </outbound>
+    
+    <on-error>
+        <trace source="apim-circuit-breaker-error">
+            Error occurred: @(context.LastError.Message)
+        </trace>
+    </on-error>
+</policies>

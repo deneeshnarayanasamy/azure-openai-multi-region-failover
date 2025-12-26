@@ -1,0 +1,138 @@
+<policies>
+    <inbound>
+        <!-- Store request details -->
+        <set-variable name="originalPath" value="@(context.Request.Url.Path)" />
+        <set-variable name="deploymentName" 
+                      value="@{
+                          var path = context.Request.Url.Path;
+                          var match = System.Text.RegularExpressions.Regex.Match(
+                              path, @"/openai/deployments/([^/]+)/");
+                          return match.Success ? match.Groups[1].Value : "";
+                      }" />
+        
+        <!-- Check if this is a streaming request -->
+        <set-variable name="isStreaming" 
+                      value="@{
+                          var body = context.Request.Body?.As<JObject>(preserveContent: true);
+                          return body != null && 
+                                 body["stream"] != null && 
+                                 body["stream"].Value<bool>() == true;
+                      }" />
+        
+        <set-backend-service base-url="https://westus-primary.openai.azure.com/openai" />
+        
+        <set-header name="api-key" exists-action="override">
+            <value>{{primary-openai-key}}</value>
+        </set-header>
+        
+        <!-- Add request ID for tracing -->
+        <set-header name="X-Request-ID" exists-action="override">
+            <value>@(Guid.NewGuid().ToString())</value>
+        </set-header>
+    </inbound>
+    
+    <backend>
+        <!-- 
+            For streaming requests, don't buffer (allows SSE to flow through)
+            For non-streaming requests, buffer to enable failover logic
+        -->
+        <forward-request 
+            buffer-response="@(!(bool)context.Variables["isStreaming"])" />
+    </backend>
+    
+    <outbound>
+        <choose>
+            <!-- Only attempt failover for non-streaming 429s -->
+            <when condition="@(context.Response.StatusCode == 429 && 
+                              !(bool)context.Variables["isStreaming"])">
+                <trace source="apim-failover">
+                    Primary backend returned 429 for non-streaming request - attempting failover
+                </trace>
+                
+                <!-- Failover to secondary region -->
+                <send-request mode="new" response-variable-name="failoverResponse" 
+                              timeout="120" ignore-error="false">
+                    <set-url>@{
+                        var deployment = context.Variables.GetValueOrDefault<string>("deploymentName");
+                        return $"https://eastus-secondary.openai.azure.com/openai/deployments/{deployment}/chat/completions?api-version=2024-08-01-preview";
+                    }</set-url>
+                    <set-method>POST</set-method>
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json</value>
+                    </set-header>
+                    <set-header name="api-key" exists-action="override">
+                        <value>{{secondary-openai-key}}</value>
+                    </set-header>
+                    <set-body>@(context.Request.Body.As<string>(preserveContent: true))</set-body>
+                </send-request>
+                
+                <return-response>
+                    <set-status code="@(((IResponse)context.Variables["failoverResponse"]).StatusCode)" 
+                                reason="@(((IResponse)context.Variables["failoverResponse"]).StatusReason)" />
+                    <set-header name="X-Served-By" exists-action="override">
+                        <value>secondary-region</value>
+                    </set-header>
+                    <set-header name="X-Failover" exists-action="override">
+                        <value>true</value>
+                    </set-header>
+                    <set-body>@(((IResponse)context.Variables["failoverResponse"]).Body.As<string>())</set-body>
+                </return-response>
+            </when>
+            
+            <!-- Handle 5xx errors for non-streaming requests -->
+            <when condition="@(context.Response.StatusCode >= 500 && 
+                              !(bool)context.Variables["isStreaming"])">
+                <trace source="apim-failover">
+                    Primary backend returned @(context.Response.StatusCode) - attempting failover
+                </trace>
+                
+                <send-request mode="new" response-variable-name="failoverResponse" 
+                              timeout="120" ignore-error="false">
+                    <set-url>@{
+                        var deployment = context.Variables.GetValueOrDefault<string>("deploymentName");
+                        return $"https://eastus-secondary.openai.azure.com/openai/deployments/{deployment}/chat/completions?api-version=2024-08-01-preview";
+                    }</set-url>
+                    <set-method>POST</set-method>
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json</value>
+                    </set-header>
+                    <set-header name="api-key" exists-action="override">
+                        <value>{{secondary-openai-key}}</value>
+                    </set-header>
+                    <set-body>@(context.Request.Body.As<string>(preserveContent: true))</set-body>
+                </send-request>
+                
+                <return-response>
+                    <set-status code="@(((IResponse)context.Variables["failoverResponse"]).StatusCode)" 
+                                reason="@(((IResponse)context.Variables["failoverResponse"]).StatusReason)" />
+                    <set-header name="X-Served-By" exists-action="override">
+                        <value>secondary-region</value>
+                    </set-header>
+                    <set-body>@(((IResponse)context.Variables["failoverResponse"]).Body.As<string>())</set-body>
+                </return-response>
+            </when>
+            
+            <!-- For streaming requests, just pass through with headers -->
+            <when condition="@((bool)context.Variables["isStreaming"])">
+                <set-header name="X-Stream-Mode" exists-action="override">
+                    <value>enabled</value>
+                </set-header>
+                <set-header name="X-Served-By" exists-action="skip">
+                    <value>primary-region-stream</value>
+                </set-header>
+            </when>
+        </choose>
+        
+        <!-- Default: Add header for non-streaming primary requests -->
+        <set-header name="X-Served-By" exists-action="skip">
+            <value>primary-region</value>
+        </set-header>
+    </outbound>
+    
+    <on-error>
+        <trace source="apim-failover-error">
+            Error occurred: @(context.LastError.Message)
+            Streaming mode: @(context.Variables.GetValueOrDefault<bool>("isStreaming", false))
+        </trace>
+    </on-error>
+</policies>
